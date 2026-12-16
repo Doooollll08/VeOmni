@@ -36,6 +36,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -1101,6 +1102,7 @@ class DeepseekV41Indexer(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         return_scores: bool = False,
+        shard: SequenceShard | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         hidden_states = hidden_states.detach()
         q_residual = q_residual.detach()
@@ -1122,19 +1124,65 @@ class DeepseekV41Indexer(nn.Module):
                 f"Layer {self.layer_idx} indexes inside the candidate blocks but none were published; "
                 "candidate_source_layer_id must name a layer in index_source_layer_ids"
             )
-        topk_idxs, student, emitted = self.veomni_dsa_indexer(
-            query,
-            index_k,
-            weights,
-            plan.range_starts,
-            plan.range_ends,
-            self.index_topk,
-            return_scores=return_scores,
-            candidate_block_size=self.candidate_block_size,
-            candidate_topk_blocks=self.candidate_topk_blocks,
-            is_candidate_source=self.is_candidate_source,
-            candidates=shared.candidates if self.uses_candidates else None,
+        zz_env = os.getenv("VEOMNI_CP_ZIGZAG_INDEXER", "1")
+        force_zigzag = zz_env == "force"
+        use_zigzag_cp = (
+            shard is not None
+            and shard.size >= 2
+            and not self.uses_candidates
+            and not return_scores
+            and query.shape[0] == 1
+            and query.shape[1] >= 2
+            and query.shape[1] % 2 == 0
+            and zz_env != "0"
+            and (force_zigzag or self.veomni_dsa_indexer.impl != "eager")
         )
+        if use_zigzag_cp:
+            from ......distributed.context_parallel.zigzag import get_zigzag_min_work, zigzag_select_by_ranges
+
+            def _select_v41(q_in, w_in, ks_in, ke_in, _offset):
+                idx, sc, em = self.veomni_dsa_indexer(
+                    q_in.transpose(0, 1).contiguous(),
+                    index_k,
+                    w_in.transpose(0, 1).contiguous(),
+                    ks_in,
+                    ke_in,
+                    self.index_topk,
+                    return_scores=False,
+                    candidate_block_size=self.candidate_block_size,
+                    candidate_topk_blocks=self.candidate_topk_blocks,
+                    is_candidate_source=self.is_candidate_source,
+                    candidates=None,
+                )
+                return sc, idx, em
+
+            student, topk_idxs, emitted = zigzag_select_by_ranges(
+                query.transpose(0, 1),
+                weights.transpose(0, 1),
+                plan.range_starts,
+                plan.range_ends,
+                _select_v41,
+                cp_group=shard.group,
+                cp_rank=shard.rank,
+                cp_size=shard.size,
+                per_half_offset=False,
+                min_work=0 if force_zigzag else get_zigzag_min_work(),
+                max_possible_work=query.shape[1] * index_k.shape[1],
+            )
+        else:
+            topk_idxs, student, emitted = self.veomni_dsa_indexer(
+                query,
+                index_k,
+                weights,
+                plan.range_starts,
+                plan.range_ends,
+                self.index_topk,
+                return_scores=return_scores,
+                candidate_block_size=self.candidate_block_size,
+                candidate_topk_blocks=self.candidate_topk_blocks,
+                is_candidate_source=self.is_candidate_source,
+                candidates=shared.candidates if self.uses_candidates else None,
+            )
         if self.is_candidate_source and emitted is not None:
             shared.candidates = emitted
         return topk_idxs, student
@@ -1437,6 +1485,7 @@ class DeepseekV41Attention(nn.Module):
                 cos,
                 sin,
                 return_scores=self.builds_indexer_loss,
+                shard=shard,
             )
         elif shared.topk_idxs is None:
             raise RuntimeError(

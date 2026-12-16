@@ -15,6 +15,7 @@
 # Upstream-Module: transformers.models.deepseek_v4.modeling_deepseek_v4
 # Base-Transformers-Version: 5.24.1
 
+import os
 from functools import partial
 from types import SimpleNamespace
 from typing import Optional
@@ -886,19 +887,71 @@ class DeepseekV4Indexer(nn.Module):
             else:
                 queries_fill_kv = past_key_values.get_seq_length(layer_idx) == seq_len
             cann_kwargs["positions_are_canonical"] = queries_fill_kv
-        index_score, top_k_indices = self.veomni_dsa_indexer(
-            query,
-            compressed_kv.transpose(0, 1),
-            query_weights,
-            self.compress_rate,
-            top_k,
-            cu_seqlen_ks=query_range_starts,
-            cu_seqlen_ke=query_range_ends,
-            packed_sequence_slices=packed_sequence_slices,
-            position_ids=position_ids if query_range_starts is None else None,
-            require_score_grad=build_indexer_loss,
-            **cann_kwargs,
+
+        index_keys = compressed_kv.transpose(0, 1)
+        zz_env = os.getenv("VEOMNI_CP_ZIGZAG_INDEXER", "1")
+        force_zigzag = zz_env == "force"
+        use_zigzag_cp = (
+            cp_enabled
+            and not build_indexer_loss
+            and query_range_starts is not None
+            and query_range_ends is not None
+            and batch == 1
+            and seq_len >= 2
+            and seq_len % 2 == 0
+            and zz_env != "0"
+            and (force_zigzag or self.veomni_dsa_indexer.impl != "eager")
         )
+        if use_zigzag_cp:
+            from ....distributed.context_parallel.zigzag import get_zigzag_min_work, zigzag_select_by_ranges
+
+            is_cann_indexer = self.veomni_dsa_indexer.impl == "cann"
+
+            def _select_slice(q_in, w_in, ks_in, ke_in, q_offset):
+                extra = dict(cann_kwargs)
+                if q_offset is not None:
+                    extra["query_offset"] = q_offset
+                return self.veomni_dsa_indexer(
+                    q_in,
+                    index_keys,
+                    w_in,
+                    self.compress_rate,
+                    top_k,
+                    cu_seqlen_ks=ks_in,
+                    cu_seqlen_ke=ke_in,
+                    packed_sequence_slices=packed_sequence_slices,
+                    position_ids=None,
+                    require_score_grad=False,
+                    **extra,
+                )
+
+            index_score, top_k_indices = zigzag_select_by_ranges(
+                query,
+                query_weights,
+                query_range_starts,
+                query_range_ends,
+                _select_slice,
+                cp_group=cp_group,
+                cp_rank=parallel_state.cp_rank,
+                cp_size=parallel_state.cp_size,
+                per_half_offset=is_cann_indexer,
+                min_work=0 if force_zigzag else get_zigzag_min_work(),
+                max_possible_work=seq_len * compressed_len,
+            )
+        else:
+            index_score, top_k_indices = self.veomni_dsa_indexer(
+                query,
+                index_keys,
+                query_weights,
+                self.compress_rate,
+                top_k,
+                cu_seqlen_ks=query_range_starts,
+                cu_seqlen_ke=query_range_ends,
+                packed_sequence_slices=packed_sequence_slices,
+                position_ids=position_ids if query_range_starts is None else None,
+                require_score_grad=build_indexer_loss,
+                **cann_kwargs,
+            )
         if ulysses_query_partition:
             top_k_indices = gather_outputs(
                 top_k_indices,

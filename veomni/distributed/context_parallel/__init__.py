@@ -25,18 +25,42 @@ from .sharding import (
     window_owner_counts,
 )
 from .support import check_cp_platform_support
+from .zigzag import (
+    DEFAULT_ZIGZAG_MIN_WORK,
+    ZigzagStats,
+    build_exchange_splits,
+    compute_chunk_causal_work,
+    get_zigzag_min_work,
+    install_zigzag_indexer,
+    pack_halves,
+    parse_contiguous_query_runs,
+    should_rebalance,
+    zigzag_plan,
+    zigzag_select_by_ranges,
+)
 
 
 __all__ = [
     "CompressorShardPlan",
+    "DEFAULT_ZIGZAG_MIN_WORK",
+    "ZigzagStats",
     "all_gather_compressed_rows",
     "check_cp_platform_support",
     "all_gather_kv",
+    "build_exchange_splits",
+    "compute_chunk_causal_work",
     "empty_compressed_rows",
     "exchange_compressor_halos",
+    "get_zigzag_min_work",
+    "install_zigzag_indexer",
     "local_window_range",
     "local_window_token_indices",
+    "pack_halves",
+    "parse_contiguous_query_runs",
     "plan_compressor_shard",
     "rebase_window_indices",
+    "should_rebalance",
     "window_owner_counts",
+    "zigzag_plan",
+    "zigzag_select_by_ranges",
 ]

@@ -535,6 +535,7 @@ def wrapper(
     position_ids: Tensor | None = None,
     positions_are_canonical: bool | None = None,
     require_score_grad: bool = False,
+    query_offset: int | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Select compressed-KV entries with the CANN Lightning Indexer.
 
@@ -585,7 +586,8 @@ def wrapper(
         # boundaries of one TND call, whose KV segments carry the prefix rows
         # their queries still see. Everything else with explicit ranges falls
         # through to the packed path, which refuses the shapes it cannot express.
-        query_offset = _context_parallel_offset(seq_len)
+        if query_offset is None:
+            query_offset = _context_parallel_offset(seq_len)
         if query_offset is not None and packed_sequence_slices is not None:
             indices, values = _select_packed_context_parallel(
                 q, k, w, width, compress_ratio, query_offset, cu_seqlen_ks, cu_seqlen_ke, packed_sequence_slices
