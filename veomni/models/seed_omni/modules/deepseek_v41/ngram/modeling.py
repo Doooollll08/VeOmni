@@ -392,16 +392,25 @@ class DeepseekV41NgramTable(ShardedEmbedding):
     def is_quantized(self) -> bool:
         return getattr(self, "weight_scale", None) is not None
 
+    def _cpu_offload_lookup(self, ids_local: torch.Tensor, target_device: torch.device) -> torch.Tensor:
+        """Gather rows from a CPU-resident table and transfer them to ``target_device``."""
+        if not self.is_quantized:
+            return F.embedding(ids_local, self.weight).to(target_device, non_blocking=True)
+        if ids_local.numel() == 0:
+            return torch.empty((*ids_local.shape, self.embedding_dim), dtype=torch.bfloat16, device=target_device)
+        rows = F.embedding(ids_local, self.weight).to(target_device, non_blocking=True)
+        scales = F.embedding(ids_local, self.weight_scale).to(target_device, non_blocking=True)
+        return dequantize_rows(rows, scales)
+
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
         """Gather ``ids``, vocab-parallel when the plan split this table over ``emb``."""
         if not self.is_quantized:
+            if not self._is_split() and self.weight.device != ids.device:
+                return self._cpu_offload_lookup(ids.to(self.weight.device), ids.device)
             return super().forward(ids)
         if not self._is_split():
             if self.weight.device != ids.device:
-                ids_local = ids.to(self.weight.device)
-                rows = F.embedding(ids_local, self.weight).to(ids.device, non_blocking=True)
-                scales = F.embedding(ids_local, self.weight_scale).to(ids.device, non_blocking=True)
-                return dequantize_rows(rows, scales)
+                return self._cpu_offload_lookup(ids.to(self.weight.device), ids.device)
             return dequantize_rows(F.embedding(ids, self.weight), F.embedding(ids, self.weight_scale))
         self._check_own_fsdp_unit()
         group = get_parallel_state().extra_parallel_group("emb")
@@ -619,6 +628,9 @@ class MeterMixin(MetricMeterMixin):
         return 0.0
 
     def get_parallel_plan(self) -> ParallelPlan:
+        if self.config.cpu_offload:
+            # Offloaded tables stay unsharded on host CPU instead of sharding over ``emb`` on accelerators.
+            return ParallelPlan(extra_parallel_plan={})
         # fqn is module-local: the tables sit directly under ``self.tables``.
         #
         #
@@ -735,6 +747,17 @@ class DeepseekV41Ngram(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModul
         return compressed
 
     def lookup(self, hash_ids: torch.Tensor) -> list[torch.Tensor]:
+        if (
+            len(self.tables) > 1
+            and hash_ids.device.type != "cpu"
+            and all(table.weight.device.type == "cpu" and not table._is_split() for table in self.tables)
+        ):
+            # Coalesce all tables' hash IDs into a single D2H transfer before CPU lookup.
+            hash_ids_cpu = hash_ids.to("cpu")
+            return [
+                table._cpu_offload_lookup(hash_ids_cpu[:, :, layer_index], hash_ids.device)
+                for layer_index, table in enumerate(self.tables)
+            ]
         return [table(hash_ids[:, :, layer_index]) for layer_index, table in enumerate(self.tables)]
 
     def forward(  # type: ignore[override]

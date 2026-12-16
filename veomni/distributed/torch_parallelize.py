@@ -147,6 +147,20 @@ def _has_extra_parallel_plan(model: nn.Module) -> bool:
     return True
 
 
+def _has_cpu_offload_config(module: nn.Module) -> bool:
+    """True when ``module`` declares standalone CPU offload on its config (e.g. Engram tables)."""
+    return bool(getattr(getattr(module, "config", None), "cpu_offload", False))
+
+
+def _collect_cpu_offload_module_params(model: nn.Module) -> set[nn.Parameter]:
+    """Collect parameters belonging to any submodule opting into standalone ``config.cpu_offload``."""
+    params: set[nn.Parameter] = set()
+    for module in model.modules():
+        if _has_cpu_offload_config(module):
+            params.update(module.parameters())
+    return params
+
+
 def _materialize_and_load_weights(
     model: nn.Module,
     weights_path: Optional[str | Mapping[str, str]],
@@ -220,6 +234,9 @@ def _materialize_and_load_weights(
             "trainable-only and the frozen base must still be loaded from weights_path."
         )
 
+    module_cpu_offload = materialize_device != "cpu" and _has_cpu_offload_config(model)
+    target_device = "cpu" if module_cpu_offload else materialize_device
+
     if weights_path is None or should_skip_hf_weight_load:
         if should_skip_hf_weight_load:
             logger.info_rank0(
@@ -229,9 +246,24 @@ def _materialize_and_load_weights(
         # Preserve non-persistent buffers on the random-init path too: HF's
         # ``_init_weights`` recomputes only rope tables shaped the way it expects,
         # so the rest would train on whatever ``to_empty()`` left behind.
-        _to_empty_preserving_nonpersistent_buffers(
-            model, materialize_device, preserve_persistent_buffers=not should_skip_hf_weight_load
-        )
+        if not module_cpu_offload and materialize_device != "cpu" and any(
+            _has_cpu_offload_config(child) for child in model.children()
+        ):
+            for child in model.children():
+                child_offload = _has_cpu_offload_config(child)
+                _to_empty_preserving_nonpersistent_buffers(
+                    child,
+                    "cpu" if child_offload else materialize_device,
+                    preserve_persistent_buffers=not should_skip_hf_weight_load,
+                )
+                if child_offload:
+                    _move_buffers_to_device(child, materialize_device)
+        else:
+            _to_empty_preserving_nonpersistent_buffers(
+                model, target_device, preserve_persistent_buffers=not should_skip_hf_weight_load
+            )
+            if module_cpu_offload:
+                _move_buffers_to_device(model, materialize_device)
         _reset_hf_initialized_flag(model)
         # Random init is unnecessary when the checkpoint will overwrite every parameter.
         if not should_skip_hf_weight_load:
@@ -256,7 +288,7 @@ def _materialize_and_load_weights(
         rank0_load_and_broadcast_weights(
             model,
             weights_path,
-            materialize_device,
+            target_device,
             dtensor_factory=distribute_tensor,
             cpu_load_param_name=cpu_load_param_name,
             max_load_broadcast_size=max_load_broadcast_size,
@@ -280,7 +312,7 @@ def _materialize_and_load_weights(
             load_model_weights_ep_sharded(
                 model,
                 weights_path,
-                materialize_device,
+                target_device,
                 dtensor_factory=_dt_local_split,
                 is_peft_model=is_peft_model,
                 adapter_path=adapter_path,
@@ -302,12 +334,14 @@ def _materialize_and_load_weights(
             load_model_weights(
                 model,
                 weights_path,
-                materialize_device,
+                target_device,
                 dtensor_factory=_dt_local_split,
                 is_peft_model=is_peft_model,
                 adapter_path=adapter_path,
                 fqn_to_index_mapping=fqn_to_index_mapping,
             )
+    if module_cpu_offload:
+        _move_buffers_to_device(model, materialize_device)
 
 
 def _veomni_shard_placement_fn(param: "nn.Parameter") -> Optional[Shard]:
@@ -864,6 +898,7 @@ def parallelize_model_fsdp2(
         "shard_placement_fn": _veomni_shard_placement_fn,
     }
     ignored_params = set(persistent_extra_parallel_params or ())
+    ignored_params.update(_collect_cpu_offload_module_params(model))
     # FSDP2 cannot shard non-floating parameters (e.g. packed int8 4-bit quantized weights);
     # ignore those already sharded by the ExtraParallel plan so ancestor FSDP groups leave them alone.
     for fqn, param in model.named_parameters():
