@@ -246,8 +246,10 @@ def _materialize_and_load_weights(
         # Preserve non-persistent buffers on the random-init path too: HF's
         # ``_init_weights`` recomputes only rope tables shaped the way it expects,
         # so the rest would train on whatever ``to_empty()`` left behind.
-        if not module_cpu_offload and materialize_device != "cpu" and any(
-            _has_cpu_offload_config(child) for child in model.children()
+        if (
+            not module_cpu_offload
+            and materialize_device != "cpu"
+            and any(_has_cpu_offload_config(child) for child in model.children())
         ):
             for child in model.children():
                 child_offload = _has_cpu_offload_config(child)

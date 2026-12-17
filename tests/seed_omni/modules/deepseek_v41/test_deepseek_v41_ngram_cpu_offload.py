@@ -16,8 +16,8 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scripts.ci.accelerator.launch_plan import LaunchSpec
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.torch_parallelize import (
     _collect_cpu_offload_module_params,
     _materialize_and_load_weights,
