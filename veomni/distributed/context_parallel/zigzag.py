@@ -462,9 +462,7 @@ def install_zigzag_indexer(
 
     if isinstance(target, type):
         if not getattr(target._select, "_veomni_zigzag_wrapped", False):
-            target._select = _wrap_select(
-                target._select, is_bound=False, min_gain=min_gain, stats=stats, cache=cache
-            )
+            target._select = _wrap_select(target._select, is_bound=False, min_gain=min_gain, stats=stats, cache=cache)
         return stats, cache
 
     # Model-level install: find every dense indexer instance.
@@ -627,9 +625,7 @@ def zigzag_select_by_ranges(
     if per_half_offset:
         out0 = select_fn(q_recv[:half], w_recv[:half], ks_recv[:half], ke_recv[:half], recv_src_chunks[0] * half)
         out1 = select_fn(q_recv[half:], w_recv[half:], ks_recv[half:], ke_recv[half:], recv_src_chunks[1] * half)
-        merged = tuple(
-            None if a is None else torch.cat((a, b), dim=1) for a, b in zip(out0, out1, strict=True)
-        )
+        merged = tuple(None if a is None else torch.cat((a, b), dim=1) for a, b in zip(out0, out1, strict=True))
     else:
         merged = select_fn(q_recv, w_recv, ks_recv, ke_recv, None)
 

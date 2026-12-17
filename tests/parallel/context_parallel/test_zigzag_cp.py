@@ -21,18 +21,20 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn as nn
-from scripts.ci.accelerator.launch_plan import LaunchSpec
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.context_parallel.zigzag import (
     ZigzagStats,
     build_exchange_splits,
     compute_chunk_causal_work,
     install_zigzag_indexer,
     pack_halves,
-    parse_contiguous_query_runs as _parse_query_runs,
     should_rebalance,
     zigzag_plan,
     zigzag_select_by_ranges,
+)
+from veomni.distributed.context_parallel.zigzag import (
+    parse_contiguous_query_runs as _parse_query_runs,
 )
 
 
@@ -231,14 +233,24 @@ def test_zigzag_end_to_end_bit_exact_simulation(world, packed):
                 chunks_grid[r][dst] = parts[dst]
         return [torch.cat([chunks_grid[src][dst] for src in range(world)], dim=0) for dst in range(world)]
 
-    q_sends = [pack_halves(full_q[0, r * local_len : (r + 1) * local_len], half, splits_per_rank[r][0]) for r in range(world)]
-    w_sends = [pack_halves(full_w[0, r * local_len : (r + 1) * local_len], half, splits_per_rank[r][0]) for r in range(world)]
-    p_sends = [pack_halves(full_pos[0, r * local_len : (r + 1) * local_len], half, splits_per_rank[r][0]) for r in range(world)]
+    q_sends = [
+        pack_halves(full_q[0, r * local_len : (r + 1) * local_len], half, splits_per_rank[r][0]) for r in range(world)
+    ]
+    w_sends = [
+        pack_halves(full_w[0, r * local_len : (r + 1) * local_len], half, splits_per_rank[r][0]) for r in range(world)
+    ]
+    p_sends = [
+        pack_halves(full_pos[0, r * local_len : (r + 1) * local_len], half, splits_per_rank[r][0])
+        for r in range(world)
+    ]
     q_recvs = sim_a2a(q_sends, forward=True)
     w_recvs = sim_a2a(w_sends, forward=True)
     p_recvs = sim_a2a(p_sends, forward=True)
     if full_seq is not None:
-        s_sends = [pack_halves(full_seq[0, r * local_len : (r + 1) * local_len], half, splits_per_rank[r][0]) for r in range(world)]
+        s_sends = [
+            pack_halves(full_seq[0, r * local_len : (r + 1) * local_len], half, splits_per_rank[r][0])
+            for r in range(world)
+        ]
         s_recvs = sim_a2a(s_sends, forward=True)
     else:
         s_recvs = [None] * world
@@ -314,7 +326,7 @@ def test_zigzag_select_by_ranges_both_modes(per_half_offset):
 @pytest.mark.parametrize("per_half_offset", [False, True])
 def test_zigzag_select_by_ranges_three_tuple_emitted(per_half_offset: bool):
     """DeepSeek-V4.1 candidate-source layers return (None, indices, bool_emitted)."""
-    seq_len, half, heads, dim, topk, num_blocks = 8, 4, 2, 4, 3, 5
+    seq_len, heads, dim, topk, num_blocks = 8, 2, 4, 3, 5
     q = torch.randn(seq_len, 1, heads, dim)
     w = torch.randn(seq_len, 1, heads)
     ks = torch.zeros(seq_len, dtype=torch.int32)
@@ -398,7 +410,3 @@ def test_zigzag_select_by_ranges_min_work_skips_short_sequences():
     assert idx.shape == (1, seq_len, topk)
     assert stats.skipped == 1
     assert stats.rebalanced == 0
-
-
-
-
